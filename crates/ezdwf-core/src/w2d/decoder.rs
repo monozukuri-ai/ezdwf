@@ -11,8 +11,10 @@ use crate::{Diagnostic, DiagnosticSeverity, DwfError, ParseOptions};
 
 const W2D_HEADER_PREFIX: &str = "V";
 /// First W2D revision (decimal hundredths) whose binary text opcode carries the
-/// trailing reserved option vector after the bounds.
-const TEXT_RESERVED_OPTION_REVISION: u16 = 55;
+/// trailing reserved option vector after the bounds. The Autodesk DWF Toolkit
+/// (`WT_Text::materialize`) gates it on REVISION_WHEN_PACKAGE_FORMAT_BEGINS
+/// (600); `(DWF V00.55)` streams written by AutoCAD have no such vector.
+const TEXT_RESERVED_OPTION_REVISION: u16 = 600;
 /// First revision whose binary Set Font starts with a field mask. Earlier
 /// streams (WHIP! 2.0 era, 00.30 and before) store a counted name followed by
 /// fixed style, charset and pitch/family fields.
@@ -571,8 +573,10 @@ impl<'a> Decoder<'a> {
         let request = self.read_u32()?;
         let privilege = self.read_u8()?;
         let charset = self.read_u8()?;
-        let typeface_name = self.read_sized_utf8(payload_end, start, "typeface name")?;
-        let logfont_name = self.read_sized_utf8(payload_end, start, "LOGFONT name")?;
+        // The names are raw byte arrays in the Toolkit (WT_Embedded_Font keeps
+        // them as WT_Byte[] in the file's code page), not guaranteed UTF-8.
+        let typeface_name = self.read_sized_utf8_lossy(payload_end, start, "typeface name")?;
+        let logfont_name = self.read_sized_utf8_lossy(payload_end, start, "LOGFONT name")?;
         let data_size = self.read_bounded_i32_size(payload_end, start, "embedded font data")?;
         let data_end = self
             .position
@@ -664,6 +668,27 @@ impl<'a> Decoder<'a> {
         Ok(size)
     }
 
+    fn read_sized_utf8_lossy(
+        &mut self,
+        payload_end: usize,
+        start: usize,
+        label: &str,
+    ) -> Result<String, DwfError> {
+        let size = self.read_bounded_i32_size(payload_end, start, label)?;
+        if size > self.options.max_w2d_string_size {
+            return Err(DwfError::W2dStringLimitExceeded {
+                resource: self.resource.to_owned(),
+                offset: start,
+                limit: self.options.max_w2d_string_size,
+            });
+        }
+        let end = self.position + size;
+        let value = String::from_utf8_lossy(&self.data[self.position..end]).into_owned();
+        self.position = end;
+        Ok(value)
+    }
+
+    #[allow(dead_code)]
     fn read_sized_utf8(
         &mut self,
         payload_end: usize,
@@ -2292,9 +2317,9 @@ impl<'a> Decoder<'a> {
         for point in &mut bounds {
             *point = self.read_relative_point_i32()?;
         }
-        // The trailing reserved option vector is absent before W2D 00.55:
-        // AutoCAD LT 2002 (00.50) and 00.42 streams go straight to the next
-        // opcode after the four bounds points.
+        // The trailing reserved option vector is absent before W2D 06.00:
+        // AutoCAD LT 2002 (00.50), 00.42 and 00.55 streams go straight to the
+        // next opcode after the four bounds points.
         if self.revision() >= TEXT_RESERVED_OPTION_REVISION {
             self.skip_count_vector(start)?;
         }
@@ -4205,6 +4230,40 @@ mod tests {
         let stream = decode_w2d(&data, "text.w2d", ParseOptions::default()).unwrap();
         assert!(stream.complete);
         assert_eq!(stream.entities.len(), 2);
+    }
+
+    #[test]
+    fn dwf_v0055_binary_text_has_no_reserved_option_vector() {
+        let mut data = b"(DWF V00.55)".to_vec();
+        binary_text(&mut data, false);
+        data.push(0x0C);
+        for value in [1_i16, 1, 2, 2] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(b"(EndOfDWF)");
+        let stream = decode_w2d(&data, "<legacy.dwf>", ParseOptions::default()).unwrap();
+        assert!(stream.complete);
+        assert_eq!(stream.entities.len(), 2);
+    }
+
+    #[test]
+    fn embedded_font_names_in_a_code_page_are_decoded_lossily() {
+        let mut data = b"(W2D V06.00)".to_vec();
+        let mut font = Vec::new();
+        font.extend_from_slice(&1_u32.to_le_bytes());
+        font.extend_from_slice(&[2, 0]);
+        // 0xE8 is "c with caron" in Windows-1250, not valid UTF-8 on its own.
+        font.extend_from_slice(&4_i32.to_le_bytes());
+        font.extend_from_slice(b"\xE8ABC");
+        font.extend_from_slice(&0_i32.to_le_bytes());
+        font.extend_from_slice(&2_i32.to_le_bytes());
+        font.extend_from_slice(&[0xAA, 0xBB]);
+        append_extended_binary(&mut data, 0x013E, &font);
+        data.extend_from_slice(b"(EndOfDWF)");
+        let stream = decode_w2d(&data, "font.w2d", ParseOptions::default()).unwrap();
+        assert_eq!(stream.embedded_fonts.len(), 1);
+        assert!(stream.embedded_fonts[0].typeface_name.ends_with("ABC"));
+        assert!(stream.complete);
     }
 
     #[test]
