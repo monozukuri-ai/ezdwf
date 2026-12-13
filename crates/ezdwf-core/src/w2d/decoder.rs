@@ -11,8 +11,10 @@ use crate::{Diagnostic, DiagnosticSeverity, DwfError, ParseOptions};
 
 const W2D_HEADER_PREFIX: &str = "V";
 /// First W2D revision (decimal hundredths) whose binary text opcode carries the
-/// trailing reserved option vector after the bounds.
-const TEXT_RESERVED_OPTION_REVISION: u16 = 55;
+/// trailing reserved option vector after the bounds. The Autodesk DWF Toolkit
+/// (`WT_Text::materialize`) gates it on REVISION_WHEN_PACKAGE_FORMAT_BEGINS
+/// (600); `(DWF V00.55)` streams written by AutoCAD have no such vector.
+const TEXT_RESERVED_OPTION_REVISION: u16 = 600;
 /// First revision whose binary Set Font starts with a field mask. Earlier
 /// streams (WHIP! 2.0 era, 00.30 and before) store a counted name followed by
 /// fixed style, charset and pitch/family fields.
@@ -2292,9 +2294,9 @@ impl<'a> Decoder<'a> {
         for point in &mut bounds {
             *point = self.read_relative_point_i32()?;
         }
-        // The trailing reserved option vector is absent before W2D 00.55:
-        // AutoCAD LT 2002 (00.50) and 00.42 streams go straight to the next
-        // opcode after the four bounds points.
+        // The trailing reserved option vector is absent before W2D 06.00:
+        // AutoCAD LT 2002 (00.50), 00.42 and 00.55 streams go straight to the
+        // next opcode after the four bounds points.
         if self.revision() >= TEXT_RESERVED_OPTION_REVISION {
             self.skip_count_vector(start)?;
         }
@@ -4203,6 +4205,20 @@ mod tests {
         }
         data.extend_from_slice(b"(EndOfDWF)");
         let stream = decode_w2d(&data, "text.w2d", ParseOptions::default()).unwrap();
+        assert!(stream.complete);
+        assert_eq!(stream.entities.len(), 2);
+    }
+
+    #[test]
+    fn dwf_v0055_binary_text_has_no_reserved_option_vector() {
+        let mut data = b"(DWF V00.55)".to_vec();
+        binary_text(&mut data, false);
+        data.push(0x0C);
+        for value in [1_i16, 1, 2, 2] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        data.extend_from_slice(b"(EndOfDWF)");
+        let stream = decode_w2d(&data, "<legacy.dwf>", ParseOptions::default()).unwrap();
         assert!(stream.complete);
         assert_eq!(stream.entities.len(), 2);
     }
