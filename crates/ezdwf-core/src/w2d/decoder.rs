@@ -573,8 +573,10 @@ impl<'a> Decoder<'a> {
         let request = self.read_u32()?;
         let privilege = self.read_u8()?;
         let charset = self.read_u8()?;
-        let typeface_name = self.read_sized_utf8(payload_end, start, "typeface name")?;
-        let logfont_name = self.read_sized_utf8(payload_end, start, "LOGFONT name")?;
+        // The names are raw byte arrays in the Toolkit (WT_Embedded_Font keeps
+        // them as WT_Byte[] in the file's code page), not guaranteed UTF-8.
+        let typeface_name = self.read_sized_utf8_lossy(payload_end, start, "typeface name")?;
+        let logfont_name = self.read_sized_utf8_lossy(payload_end, start, "LOGFONT name")?;
         let data_size = self.read_bounded_i32_size(payload_end, start, "embedded font data")?;
         let data_end = self
             .position
@@ -666,6 +668,27 @@ impl<'a> Decoder<'a> {
         Ok(size)
     }
 
+    fn read_sized_utf8_lossy(
+        &mut self,
+        payload_end: usize,
+        start: usize,
+        label: &str,
+    ) -> Result<String, DwfError> {
+        let size = self.read_bounded_i32_size(payload_end, start, label)?;
+        if size > self.options.max_w2d_string_size {
+            return Err(DwfError::W2dStringLimitExceeded {
+                resource: self.resource.to_owned(),
+                offset: start,
+                limit: self.options.max_w2d_string_size,
+            });
+        }
+        let end = self.position + size;
+        let value = String::from_utf8_lossy(&self.data[self.position..end]).into_owned();
+        self.position = end;
+        Ok(value)
+    }
+
+    #[allow(dead_code)]
     fn read_sized_utf8(
         &mut self,
         payload_end: usize,
@@ -4221,6 +4244,26 @@ mod tests {
         let stream = decode_w2d(&data, "<legacy.dwf>", ParseOptions::default()).unwrap();
         assert!(stream.complete);
         assert_eq!(stream.entities.len(), 2);
+    }
+
+    #[test]
+    fn embedded_font_names_in_a_code_page_are_decoded_lossily() {
+        let mut data = b"(W2D V06.00)".to_vec();
+        let mut font = Vec::new();
+        font.extend_from_slice(&1_u32.to_le_bytes());
+        font.extend_from_slice(&[2, 0]);
+        // 0xE8 is "c with caron" in Windows-1250, not valid UTF-8 on its own.
+        font.extend_from_slice(&4_i32.to_le_bytes());
+        font.extend_from_slice(b"\xE8ABC");
+        font.extend_from_slice(&0_i32.to_le_bytes());
+        font.extend_from_slice(&2_i32.to_le_bytes());
+        font.extend_from_slice(&[0xAA, 0xBB]);
+        append_extended_binary(&mut data, 0x013E, &font);
+        data.extend_from_slice(b"(EndOfDWF)");
+        let stream = decode_w2d(&data, "font.w2d", ParseOptions::default()).unwrap();
+        assert_eq!(stream.embedded_fonts.len(), 1);
+        assert!(stream.embedded_fonts[0].typeface_name.ends_with("ABC"));
+        assert!(stream.complete);
     }
 
     #[test]
