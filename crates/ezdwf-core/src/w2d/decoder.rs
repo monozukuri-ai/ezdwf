@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -11,9 +12,8 @@ use crate::{Diagnostic, DiagnosticSeverity, DwfError, ParseOptions};
 
 const W2D_HEADER_PREFIX: &str = "V";
 /// First W2D revision (decimal hundredths) whose binary text opcode carries the
-/// trailing reserved option vector after the bounds. The Autodesk DWF Toolkit
-/// (`WT_Text::materialize`) gates it on REVISION_WHEN_PACKAGE_FORMAT_BEGINS
-/// (600); `(DWF V00.55)` streams written by AutoCAD have no such vector.
+/// trailing reserved option vector after the bounds. This matches the DWF
+/// Toolkit's `REVISION_WHEN_PACKAGE_FORMAT_BEGINS` in `WT_Text::materialize`.
 const TEXT_RESERVED_OPTION_REVISION: u16 = 600;
 /// First revision whose binary Set Font starts with a field mask. Earlier
 /// streams (WHIP! 2.0 era, 00.30 and before) store a counted name followed by
@@ -573,10 +573,10 @@ impl<'a> Decoder<'a> {
         let request = self.read_u32()?;
         let privilege = self.read_u8()?;
         let charset = self.read_u8()?;
-        // The names are raw byte arrays in the Toolkit (WT_Embedded_Font keeps
-        // them as WT_Byte[] in the file's code page), not guaranteed UTF-8.
-        let typeface_name = self.read_sized_utf8_lossy(payload_end, start, "typeface name")?;
-        let logfont_name = self.read_sized_utf8_lossy(payload_end, start, "LOGFONT name")?;
+        let (typeface_name, typeface_lossy) =
+            self.read_binary_font_name(payload_end, start, "typeface name")?;
+        let (logfont_name, logfont_lossy) =
+            self.read_binary_font_name(payload_end, start, "LOGFONT name")?;
         let data_size = self.read_bounded_i32_size(payload_end, start, "embedded font data")?;
         let data_end = self
             .position
@@ -590,6 +590,9 @@ impl<'a> Decoder<'a> {
         }
         let data = self.data[self.position..data_end].to_vec();
         self.position = data_end;
+        if typeface_lossy || logfont_lossy {
+            self.warn_lossy_font_name(start, "0x013E");
+        }
         self.embedded_fonts.push(W2dEmbeddedFont {
             request,
             privilege,
@@ -668,47 +671,28 @@ impl<'a> Decoder<'a> {
         Ok(size)
     }
 
-    fn read_sized_utf8_lossy(
+    fn read_binary_font_name(
         &mut self,
         payload_end: usize,
         start: usize,
         label: &str,
-    ) -> Result<String, DwfError> {
+    ) -> Result<(String, bool), DwfError> {
         let size = self.read_bounded_i32_size(payload_end, start, label)?;
-        if size > self.options.max_w2d_string_size {
-            return Err(DwfError::W2dStringLimitExceeded {
-                resource: self.resource.to_owned(),
-                offset: start,
-                limit: self.options.max_w2d_string_size,
-            });
-        }
-        let end = self.position + size;
-        let value = String::from_utf8_lossy(&self.data[self.position..end]).into_owned();
-        self.position = end;
-        Ok(value)
+        self.check_string_size(size, start)?;
+        let begin = self.position;
+        self.position += size;
+        Ok(decode_embedded_font_name(&self.data[begin..self.position]))
     }
 
-    #[allow(dead_code)]
-    fn read_sized_utf8(
-        &mut self,
-        payload_end: usize,
-        start: usize,
-        label: &str,
-    ) -> Result<String, DwfError> {
-        let size = self.read_bounded_i32_size(payload_end, start, label)?;
-        if size > self.options.max_w2d_string_size {
-            return Err(DwfError::W2dStringLimitExceeded {
-                resource: self.resource.to_owned(),
-                offset: start,
-                limit: self.options.max_w2d_string_size,
-            });
-        }
-        let end = self.position + size;
-        let value = std::str::from_utf8(&self.data[self.position..end])
-            .map_err(|_| self.error_at(start, format!("{label} is not UTF-8")))?
-            .to_owned();
-        self.position = end;
-        Ok(value)
+    fn warn_lossy_font_name(&mut self, start: usize, opcode: &str) {
+        self.push_diagnostic(
+            "W2D_EMBEDDED_FONT_NAME_LOSSY",
+            DiagnosticSeverity::Warning,
+            "embedded font name contains non-UTF-8 bytes".to_owned(),
+            "replaced undecodable sequences with U+FFFD and kept the font data",
+            start,
+            Some(opcode.to_owned()),
+        );
     }
 
     fn require_payload_end(
@@ -1608,13 +1592,8 @@ impl<'a> Decoder<'a> {
             "typeface size",
         )?)
         .map_err(|_| self.error_at(start, "typeface size exceeds addressable memory"))?;
-        let typeface_name = self.read_embedded_ascii_string(
-            raw,
-            &mut position,
-            start,
-            typeface_size,
-            "typeface name",
-        )?;
+        let (typeface_name, typeface_lossy) =
+            self.read_ascii_font_name(raw, &mut position, start, typeface_size, "typeface name")?;
         let logfont_size = usize::try_from(self.read_embedded_ascii_uint(
             raw,
             &mut position,
@@ -1622,14 +1601,13 @@ impl<'a> Decoder<'a> {
             "LOGFONT size",
         )?)
         .map_err(|_| self.error_at(start, "LOGFONT size exceeds addressable memory"))?;
-        let logfont_name = self.read_embedded_ascii_string(
-            raw,
-            &mut position,
-            start,
-            logfont_size,
-            "LOGFONT name",
-        )?;
+        let (logfont_name, logfont_lossy) =
+            self.read_ascii_font_name(raw, &mut position, start, logfont_size, "LOGFONT name")?;
         let data = self.read_embedded_ascii_data(raw, &mut position, start)?;
+        let opcode = format!("({name}");
+        if typeface_lossy || logfont_lossy {
+            self.warn_lossy_font_name(start, &opcode);
+        }
         self.embedded_fonts.push(W2dEmbeddedFont {
             request,
             privilege,
@@ -1637,7 +1615,7 @@ impl<'a> Decoder<'a> {
             typeface_name,
             logfont_name,
             data,
-            source: self.source_span(start, raw.len(), format!("({name}")),
+            source: self.source_span(start, raw.len(), opcode),
         });
         Ok(())
     }
@@ -1682,21 +1660,15 @@ impl<'a> Decoder<'a> {
             .ok_or_else(|| self.error_at(start, format!("{label} must be an unsigned integer")))
     }
 
-    fn read_embedded_ascii_string(
+    fn read_ascii_font_name(
         &self,
         raw: &[u8],
         position: &mut usize,
         start: usize,
         size: usize,
         label: &str,
-    ) -> Result<String, DwfError> {
-        if size > self.options.max_w2d_string_size {
-            return Err(DwfError::W2dStringLimitExceeded {
-                resource: self.resource.to_owned(),
-                offset: start,
-                limit: self.options.max_w2d_string_size,
-            });
-        }
+    ) -> Result<(String, bool), DwfError> {
+        self.check_string_size(size, start)?;
         while raw
             .get(*position)
             .is_some_and(|byte| is_w2d_whitespace(*byte))
@@ -1709,11 +1681,8 @@ impl<'a> Decoder<'a> {
         let bytes = raw
             .get(*position..end)
             .ok_or_else(|| self.error_at(start, format!("truncated {label}")))?;
-        let value = std::str::from_utf8(bytes)
-            .map_err(|_| self.error_at(start, format!("{label} is not UTF-8")))?
-            .to_owned();
         *position = end;
-        Ok(value)
+        Ok(decode_embedded_font_name(bytes))
     }
 
     fn read_embedded_ascii_data(
@@ -2317,9 +2286,7 @@ impl<'a> Decoder<'a> {
         for point in &mut bounds {
             *point = self.read_relative_point_i32()?;
         }
-        // The trailing reserved option vector is absent before W2D 06.00:
-        // AutoCAD LT 2002 (00.50), 00.42 and 00.55 streams go straight to the
-        // next opcode after the four bounds points.
+        // In legacy DWF through 00.55 the next opcode follows the bounds.
         if self.revision() >= TEXT_RESERVED_OPTION_REVISION {
             self.skip_count_vector(start)?;
         }
@@ -2890,6 +2857,15 @@ impl<'a> Decoder<'a> {
         Ok(u32::from_le_bytes(
             bytes.try_into().expect("four-byte slice"),
         ))
+    }
+}
+
+/// Both encodings of WT_Embedded_Font store counted bytes. Report any
+/// replacements without guessing the producer's character encoding.
+fn decode_embedded_font_name(bytes: &[u8]) -> (String, bool) {
+    match String::from_utf8_lossy(bytes) {
+        Cow::Borrowed(name) => (name.to_owned(), false),
+        Cow::Owned(name) => (name, true),
     }
 }
 
@@ -3531,6 +3507,16 @@ mod tests {
         data.push(b'}');
     }
 
+    fn append_embedded_font(data: &mut Vec<u8>, typeface: &[u8], logfont: &[u8]) {
+        let mut font = 1_u32.to_le_bytes().to_vec();
+        font.extend_from_slice(&[2, 0]);
+        for bytes in [typeface, logfont, &[0xAA, 0xBB]] {
+            font.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+            font.extend_from_slice(bytes);
+        }
+        append_extended_binary(data, 0x013E, &font);
+    }
+
     fn zlib_wrapper(payload: &[u8]) -> Vec<u8> {
         use flate2::{Compress, Compression, FlushCompress};
 
@@ -4063,15 +4049,7 @@ mod tests {
         image.push(1);
         append_extended_binary(&mut data, 0x0004, &image);
 
-        let mut font = Vec::new();
-        font.extend_from_slice(&1_u32.to_le_bytes());
-        font.extend_from_slice(&[2, 0]);
-        font.extend_from_slice(&5_i32.to_le_bytes());
-        font.extend_from_slice(b"Arial");
-        font.extend_from_slice(&0_i32.to_le_bytes());
-        font.extend_from_slice(&2_i32.to_le_bytes());
-        font.extend_from_slice(&[0xAA, 0xBB]);
-        append_extended_binary(&mut data, 0x013E, &font);
+        append_embedded_font(&mut data, "ゴシック".as_bytes(), b"");
 
         let mut block_ref = 3_u16.to_le_bytes().to_vec();
         block_ref.extend_from_slice(&[1, 2, 3, 4]);
@@ -4087,6 +4065,8 @@ mod tests {
                     && image.color_map.len() == 2
                     && image.data == [1]
         ));
+        assert_eq!(stream.embedded_fonts[0].typeface_name, "ゴシック");
+        assert_eq!(stream.embedded_fonts[0].logfont_name, "");
         assert_eq!(stream.embedded_fonts[0].data, [0xAA, 0xBB]);
         assert_eq!(stream.block_refs[0].format, "3");
         assert_eq!(stream.block_refs[0].payload, [1, 2, 3, 4]);
@@ -4197,7 +4177,7 @@ mod tests {
     fn legacy_binary_text_has_no_reserved_option_vector() {
         // AutoCAD LT 2002 writes (DWF V00.50) text as position, string,
         // overscore, underscore and bounds, then the next opcode directly.
-        for version in ["00.42", "00.50"] {
+        for version in ["00.42", "00.50", "00.55"] {
             let mut data = format!("(DWF V{version})").into_bytes();
             binary_text(&mut data, false);
             data.push(0x0C);
@@ -4207,16 +4187,20 @@ mod tests {
             data.extend_from_slice(b"(EndOfDWF)");
             let stream = decode_w2d(&data, "<legacy.dwf>", ParseOptions::default()).unwrap();
             assert!(stream.complete, "{version}");
+            assert!(stream.end_of_dwf_seen, "{version}");
             assert_eq!(stream.entities.len(), 2, "{version}");
             assert!(matches!(
                 &stream.entities[0].geometry,
                 W2dGeometry::Text { text, position: W2dPoint { x: 10, y: 20 }, bounds: Some(_) }
                     if text == "A1"
             ));
-            assert!(matches!(
+            assert_eq!(
                 stream.entities[1].geometry,
-                W2dGeometry::Line { .. }
-            ));
+                W2dGeometry::Line {
+                    start: W2dPoint { x: 11, y: 23 },
+                    end: W2dPoint { x: 13, y: 25 },
+                }
+            );
         }
 
         // W2D 06.00 keeps the reserved vector.
@@ -4233,37 +4217,40 @@ mod tests {
     }
 
     #[test]
-    fn dwf_v0055_binary_text_has_no_reserved_option_vector() {
+    fn non_utf8_font_names_preserve_compressed_v0055_geometry() {
+        let mut inner = Vec::new();
+        binary_text(&mut inner, false);
+        append_embedded_font(&mut inner, b"\xE8ABC", b"Z\xF8");
+        inner.extend_from_slice(b"(Line 0,0 1,1)(EndOfDWF)");
         let mut data = b"(DWF V00.55)".to_vec();
-        binary_text(&mut data, false);
-        data.push(0x0C);
-        for value in [1_i16, 1, 2, 2] {
-            data.extend_from_slice(&value.to_le_bytes());
-        }
-        data.extend_from_slice(b"(EndOfDWF)");
-        let stream = decode_w2d(&data, "<legacy.dwf>", ParseOptions::default()).unwrap();
+        data.extend_from_slice(&zlib_wrapper(&inner));
+
+        let stream = decode_w2d(&data, "font.dwf", ParseOptions::default()).unwrap();
         assert!(stream.complete);
+        assert!(stream.end_of_dwf_seen);
         assert_eq!(stream.entities.len(), 2);
+        assert_eq!(stream.embedded_fonts.len(), 1);
+        let font = &stream.embedded_fonts[0];
+        assert_eq!(font.typeface_name, "\u{FFFD}ABC");
+        assert_eq!(font.logfont_name, "Z\u{FFFD}");
+        assert_eq!(font.data, [0xAA, 0xBB]);
+        assert_eq!(stream.diagnostics.len(), 1);
+        assert_eq!(stream.diagnostics[0].code, "W2D_EMBEDDED_FONT_NAME_LOSSY");
+        assert_eq!(stream.diagnostics[0].details["opcode"], "0x013E");
     }
 
     #[test]
-    fn embedded_font_names_in_a_code_page_are_decoded_lossily() {
-        let mut data = b"(W2D V06.00)".to_vec();
-        let mut font = Vec::new();
-        font.extend_from_slice(&1_u32.to_le_bytes());
-        font.extend_from_slice(&[2, 0]);
-        // 0xE8 is "c with caron" in Windows-1250, not valid UTF-8 on its own.
-        font.extend_from_slice(&4_i32.to_le_bytes());
-        font.extend_from_slice(b"\xE8ABC");
-        font.extend_from_slice(&0_i32.to_le_bytes());
-        font.extend_from_slice(&2_i32.to_le_bytes());
-        font.extend_from_slice(&[0xAA, 0xBB]);
-        append_extended_binary(&mut data, 0x013E, &font);
-        data.extend_from_slice(b"(EndOfDWF)");
-        let stream = decode_w2d(&data, "font.w2d", ParseOptions::default()).unwrap();
-        assert_eq!(stream.embedded_fonts.len(), 1);
-        assert!(stream.embedded_fonts[0].typeface_name.ends_with("ABC"));
-        assert!(stream.complete);
+    fn non_utf8_font_names_still_obey_source_byte_limits() {
+        let mut data = b"(W2D V06.00)(Line 0,0 1,1)".to_vec();
+        append_embedded_font(&mut data, b"Arial", b"\xE8ABCDEF");
+        let options = ParseOptions {
+            max_w2d_string_size: 6,
+            ..ParseOptions::default()
+        };
+        assert!(matches!(
+            decode_w2d(&data, "font.w2d", options),
+            Err(DwfError::W2dStringLimitExceeded { limit: 6, .. })
+        ));
     }
 
     #[test]
