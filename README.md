@@ -119,6 +119,11 @@ added to `drawing.diagnostics` (details: `opcode`, `consumed_bytes`,
 yields nothing drawable before the failure still raises the original error,
 and resource limits always fail closed.
 
+Embedded font names are byte strings. If a name contains invalid UTF-8,
+the decoder substitutes U+FFFD for those sequences and reports a
+`W2D_EMBEDDED_FONT_NAME_LOSSY` warning. It preserves the font data and
+continues reading the drawing.
+
 Common 2D geometry, layers, colors, line and fill styles, text, raster images,
 clips, opacity masks, gradients, Canvas groups, and VisualBrush resources are
 represented in the normalized model. DWFx package fonts can be decoded into

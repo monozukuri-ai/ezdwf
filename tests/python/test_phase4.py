@@ -69,6 +69,25 @@ def test_read_supports_legacy_and_renders_raw_rgb_image() -> None:
     assert base64.b64decode(uri.split(",", 1)[1]).startswith(b"\x89PNG\r\n\x1a\n")
 
 
+def test_non_utf8_embedded_font_name_keeps_following_geometry() -> None:
+    data = (
+        b"(DWF V00.55)(Embedded_Font 1 2 0 5 Arial 2 A\xe8 (2 AABB))"
+        b"(Line 0,0 1,1)(EndOfDWF)"
+    )
+    drawing = ezdwf.read(data)
+    stream = drawing.legacy_stream
+    assert stream is not None and stream.complete and stream.end_of_dwf_seen
+    assert drawing.stats()["entity_count"] == 1
+    (font,) = stream.embedded_fonts
+    assert font.typeface_name == "Arial"
+    assert font.logfont_name == "A\ufffd"
+    assert font.data == b"\xaa\xbb"
+    (warning,) = drawing.diagnostics
+    assert warning.code == "W2D_EMBEDDED_FONT_NAME_LOSSY"
+    assert warning.severity == "warning"
+    assert warning.offset == font.source.offset
+
+
 def test_internal_compression_limits_are_enforced() -> None:
     data = b"(W2D V06.00)" + _compressed_wrapper(b"(Comment " + b"x" * 100 + b")")
     with pytest.raises(ezdwf.DwfLimitError, match="expanded W2D data"):
